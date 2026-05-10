@@ -1,0 +1,10 @@
+# Mikrotik connection databases — may contain credentials and network info.
+# Keep them out of the public repo.
+*.cdb
+*.cdb.bak
+*.cdb.bak.*
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
