@@ -23,7 +23,7 @@ No third-party dependencies — uses only the Python 3 standard library.
 ```sh
 python3 winbox_cdb.py <file.cdb> list                                  [--group GROUP]
 python3 winbox_cdb.py <file.cdb> show   --addr <IP-or-MAC>
-python3 winbox_cdb.py <file.cdb> set    --addr <IP-or-MAC> [--comment TEXT] [--group TEXT]
+python3 winbox_cdb.py <file.cdb> set    --addr <IP-or-MAC> [--new-addr <IP-or-MAC>] [--user TEXT] [--password TEXT] [--romon-agent <IP>] [--comment TEXT] [--group TEXT]
 python3 winbox_cdb.py <file.cdb> delete --addr <IP-or-MAC> [-y]
 ```
 
@@ -43,6 +43,18 @@ python3 winbox_cdb.py sample.cdb show --addr 10.109.9.35
 python3 winbox_cdb.py sample.cdb set --addr 10.109.9.35 \
     --comment "RAT-C-COR-A" --group "RAT-C (Core)"
 
+# Change the address (renumbering / replacing hardware).
+# Letters in MAC addresses are upper-cased automatically.
+python3 winbox_cdb.py sample.cdb set --addr 10.109.9.35 --new-addr 10.109.9.36
+python3 winbox_cdb.py sample.cdb set --addr 10.109.9.36 --new-addr aa:bb:cc:dd:ee:ff
+
+# Rotate credentials.
+python3 winbox_cdb.py sample.cdb set --addr 10.109.9.35 --user "operator" --password "newpw"
+
+# Change or clear the RoMON agent (only on entries that already use one).
+python3 winbox_cdb.py sample.cdb set --addr 00:15:5D:09:7B:39 --romon-agent 10.109.9.36
+python3 winbox_cdb.py sample.cdb set --addr 00:15:5D:09:7B:39 --romon-agent ""
+
 # Clear the comment.
 python3 winbox_cdb.py sample.cdb set --addr 10.109.9.35 --comment ""
 
@@ -61,6 +73,24 @@ python3 winbox_cdb.py sample.cdb delete --addr 10.109.9.35
 - If 0 entries match, the command fails with exit code `2`.
 - If more than 1 entry matches, the command fails with exit code `3` and lists them.
   Every operation targets exactly one entry — there is no bulk mode by design.
+
+`--new-addr` (on `set`) accepts IPv4, IPv6 or a MAC address. Input is
+validated and normalized before writing:
+
+- MAC letters are upper-cased (`aa:bb:cc:dd:ee:ff` → `AA:BB:CC:DD:EE:FF`).
+- IPv4 / IPv6 are stored in `ipaddress` canonical form.
+- Invalid values are rejected before any file is touched.
+- If another entry already has the requested address, `set` refuses with
+  exit code `3` and points at the colliding entry.
+
+`--romon-agent` (on `set`) updates the RoMON Agent field (fid 11):
+
+- Accepts an IPv4 or IPv6 address. Empty string (`""`) clears the field.
+- Anything else is rejected before any file is touched.
+- The tool only **updates** an existing RoMON Agent field; it cannot
+  add the field to records that don't already have one. If a connection
+  has no RoMON Agent yet, configure it once through Winbox first, then
+  this tool can take over the future updates.
 
 ---
 
@@ -131,7 +161,8 @@ Field IDs known to this tool:
 | 4   | **comment / display label**          |
 | 6   | `<own>` keep-password flag           |
 | 8   | **group**                            |
-| 11/12 | sub-folder (only in kind `07 00 00 01`) |
+| 11  | **RoMON agent** (IPv4/IPv6, may be empty) |
+| 12  | **Session** (e.g. *IP Services*)     |
 
 String length is one byte, so `--comment` / `--group` values are limited
 to **254 bytes** (UTF-8 encoded). The tool refuses longer values rather
