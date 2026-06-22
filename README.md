@@ -1,18 +1,18 @@
 # winbox_cdb.py
 
-> **Personal note.** I wrote this little helper during a larger network
-> migration to bulk-edit comments and groups in an unencrypted Winbox 4.1
-> `.cdb` file. Out of 100+ saved devices, about a dozen entries needed
-> adjusting — doing that one by one through the Winbox GUI is exhausting,
-> so a small CLI that runs one targeted edit per invocation made the batch
-> tractable. It's a personal tool that turned out useful enough to share;
-> the parser was reverse-engineered from a single sample file, so treat
-> it accordingly.
+> **Personal note from [dko-strd/winbox4-cdb-editor](https://github.com/dko-strd/winbox4-cdb-editor).**
+> I wrote this little helper during a larger network migration to bulk-edit
+> comments and groups in an unencrypted Winbox 4.1 `.cdb` file. Out of 100+
+> saved devices, about a dozen entries needed adjusting — doing that one by
+> one through the Winbox GUI is exhausting, so a small CLI that runs one
+> targeted edit per invocation made the batch tractable. It's a personal tool
+> that turned out useful enough to share; the parser was reverse-engineered
+> from a single sample file, so treat it accordingly.
 
 A small Python CLI to inspect and edit a Winbox 4 connection database (`*.cdb`).
 
-Targets one connection at a time, looked up by its address (IP or MAC).
-Supports `list`, `show`, `set` (comment / group) and `delete`.
+Supports `list`, `show`, `set`, `delete`, and CSV `export-csv` /
+`import-csv` for spreadsheet-style bulk editing.
 
 No third-party dependencies — uses only the Python 3 standard library.
 
@@ -25,6 +25,8 @@ python3 winbox_cdb.py <file.cdb> list                                  [--group 
 python3 winbox_cdb.py <file.cdb> show   --addr <IP-or-MAC>
 python3 winbox_cdb.py <file.cdb> set    --addr <IP-or-MAC> [--new-addr <IP-or-MAC>] [--user TEXT] [--password TEXT] [--romon-agent <IP>] [--comment TEXT] [--group TEXT]
 python3 winbox_cdb.py <file.cdb> delete --addr <IP-or-MAC> [-y]
+python3 winbox_cdb.py <file.cdb> export-csv <file.csv> [--force]
+python3 winbox_cdb.py <file.cdb> import-csv <file.csv> [--out <edited.cdb> | --apply] [--allow-add] [--force]
 ```
 
 ### Examples
@@ -60,7 +62,75 @@ python3 winbox_cdb.py sample.cdb set --addr 10.109.9.35 --comment ""
 
 # Delete an entry (asks for confirmation; pass -y to skip it).
 python3 winbox_cdb.py sample.cdb delete --addr 10.109.9.35
+
+# Export all records to CSV for spreadsheet/text-editor editing.
+python3 winbox_cdb.py sample.cdb export-csv connections.csv
+
+# Validate an edited CSV without writing anything.
+python3 winbox_cdb.py sample.cdb import-csv connections.csv
+
+# Write edited CSV output to a new .cdb file.
+python3 winbox_cdb.py sample.cdb import-csv connections.csv --out edited.cdb
+
+# Apply edited CSV back to the source file using the normal backup policy.
+python3 winbox_cdb.py sample.cdb import-csv connections.csv --apply
 ```
+
+---
+
+## CSV bulk editing
+
+`export-csv` writes a UTF-8 CSV with these columns:
+
+```csv
+__source_sha256,__record_index,__record_hash,__action,__clone_from,__delete,kind,name,address,user,password,comment,group,romon_agent,session,keep_password
+```
+
+`import-csv` accepts comma, semicolon, or tab-delimited files. This helps
+with spreadsheet applications in locales where CSV is saved with `;`.
+If a spreadsheet strips the leading zero from the informational `kind`
+column (`07000001` → `7000001`), import tolerates it; the hidden record
+hash is the authoritative safety check.
+
+Spreadsheet-safe workflow:
+
+1. Export the `.cdb` to CSV.
+2. Edit only the editable columns: `address`, `user`, `password`,
+   `comment`, `group`, and `romon_agent`.
+3. To delete an existing record, set `__delete` to `yes`.
+4. Run `import-csv` once without `--out` or `--apply` to validate.
+5. Write to a new `.cdb` with `--out`, or write back in place with `--apply`.
+
+Import refuses to continue if:
+
+- the CSV was exported from a different/stale `.cdb` file,
+- a hidden record index/hash column was changed,
+- an original record row is missing (use `__delete=yes` instead),
+- a read-only column such as `name`, `session`, or `kind` changed on an
+  existing row,
+- a string is longer than the Winbox one-byte length field allows.
+
+### Adding rows by cloning
+
+Creating records completely from scratch is still risky, but CSV import can
+clone an existing record and patch known fields:
+
+1. Copy an existing CSV row that is similar to the connection you want.
+2. Set `__action` to `add`.
+3. Set `__clone_from` to the source record index, or leave the copied
+   `__record_index` in place.
+4. Change `name`, `address`, `user`, `password`, `comment`, `group`, etc.
+5. Import with `--allow-add`.
+
+Example:
+
+```sh
+python3 winbox_cdb.py sample.cdb import-csv connections.csv --out edited.cdb --allow-add
+```
+
+For cloned rows, the tool updates the observed record-id field (`0xFE0001`)
+to the next record number. Both compact one-byte and wide four-byte u32 forms
+are supported.
 
 ---
 
@@ -96,7 +166,7 @@ validated and normalized before writing:
 
 ## Safety guarantees
 
-Every write command (`set`, `delete`):
+Every in-place write command (`set`, `delete`, `import-csv --apply`):
 
 1. **Refuses to run** if a `<file>.lock` is present next to the database.
 2. **Manages a single backup** `<file>.bak` next to the database, with the
@@ -172,11 +242,11 @@ than guessing a different encoding.
 
 ## Limitations
 
-- **No `add` command.** The per-record header contains small-int slots
-  whose meaning isn't fully decoded; creating a fresh record from
-  scratch risks Winbox rejecting or rewriting the file. Cloning an
-  existing record and patching its fields is a safer path if this
-  is ever needed.
+- **No standalone `add` command.** The per-record header contains small-int
+  slots whose meaning isn't fully decoded; creating a fresh record from
+  scratch risks Winbox rejecting or rewriting the file. CSV import can add
+  rows by cloning an existing record and patching known fields, which is the
+  safer path currently implemented.
 - Only fields with **explicit** framing can be safely set; fields 4
   (comment) and 8 (group) both qualify. The implicit-framing name
   field (fid 0) is not editable through `set`.
@@ -190,7 +260,23 @@ than guessing a different encoding.
 
 - `winbox_cdb.py` — the CLI tool (parser + editor in one file).
 - `check_roundtrip.py` — sanity check: re-serialize and compare to original.
+- `tests/` — CSV workflow fixtures and regression tests.
 - `sample.cdb` — local working copy for development / testing.
+
+Run the regression tests:
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+---
+
+## Contributors
+
+- [dko-strd](https://github.com/dko-strd/winbox4-cdb-editor) — original
+  author and maintainer.
+- [sevenuthsky](https://github.com/sevenuthsky) — CSV bulk-edit workflow,
+  clone-add support, and regression tests.
 
 ---
 

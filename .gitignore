@@ -3,6 +3,7 @@
 *.cdb
 *.cdb.bak
 *.cdb.bak.*
+!tests/fixtures/test_1.cdb
 
 # Python bytecode
 __pycache__/

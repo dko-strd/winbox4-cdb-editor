@@ -9,6 +9,8 @@ Supports: list, show, set (comment/group), delete.
 from __future__ import annotations
 
 import argparse
+import csv
+import hashlib
 import ipaddress
 import os
 import re
@@ -29,9 +31,53 @@ FID_COMMENT = 4
 FID_KEEP_PWD = 6
 FID_GROUP = 8
 FID_ROMON_AGENT = 11
+FID_SESSION = 12
 
 KIND_MANAGED = b"\x05\x00\x00\x00"
 KIND_SUBENTRY = b"\x07\x00\x00\x01"
+
+CSV_COLUMNS = [
+    "__source_sha256",
+    "__record_index",
+    "__record_hash",
+    "__action",
+    "__clone_from",
+    "__delete",
+    "kind",
+    "name",
+    "address",
+    "user",
+    "password",
+    "comment",
+    "group",
+    "romon_agent",
+    "session",
+    "keep_password",
+]
+
+CSV_EDITABLE_COLUMNS = {
+    "address": FID_ADDR,
+    "user": FID_LOGIN,
+    "password": FID_PASSWORD,
+    "comment": FID_COMMENT,
+    "group": FID_GROUP,
+    "romon_agent": FID_ROMON_AGENT,
+}
+
+CSV_ADD_COLUMNS = {
+    "name": FID_NAME,
+    "address": FID_ADDR,
+    "user": FID_LOGIN,
+    "password": FID_PASSWORD,
+    "comment": FID_COMMENT,
+    "group": FID_GROUP,
+    "romon_agent": FID_ROMON_AGENT,
+    "session": FID_SESSION,
+    "keep_password": FID_KEEP_PWD,
+}
+
+CSV_READONLY_COLUMNS = ("kind", "name", "session", "keep_password")
+CSV_RECORD_ID_KEY = 0xFE0001
 
 
 @dataclass
@@ -129,6 +175,20 @@ def serialize(records: Iterable[Record]) -> bytes:
     return bytes(out)
 
 
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def record_hash(rec: Record) -> str:
+    return sha256_bytes(bytes(rec.body))
+
+
+def clone_record(rec: Record) -> Record:
+    cloned = Record(kind=rec.kind, body=bytearray(rec.body))
+    cloned.fields = parse_record(cloned.body)
+    return cloned
+
+
 def get_field(rec: Record, fid: int) -> Field | None:
     for f in rec.fields:
         if f.fid == fid:
@@ -204,6 +264,440 @@ def get_str(rec: Record, fid: int, default: str = "") -> str:
         return f.value.decode("utf-8")
     except UnicodeDecodeError:
         return f.value.decode("latin-1")
+
+
+def csv_row_for_record(source_hash: str, idx: int, rec: Record) -> dict[str, str]:
+    return {
+        "__source_sha256": source_hash,
+        "__record_index": str(idx),
+        "__record_hash": record_hash(rec),
+        "__action": "",
+        "__clone_from": "",
+        "__delete": "",
+        "kind": rec.kind.hex(),
+        "name": get_str(rec, FID_NAME),
+        "address": get_str(rec, FID_ADDR),
+        "user": get_str(rec, FID_LOGIN),
+        "password": get_str(rec, FID_PASSWORD),
+        "comment": get_str(rec, FID_COMMENT),
+        "group": get_str(rec, FID_GROUP),
+        "romon_agent": get_str(rec, FID_ROMON_AGENT),
+        "session": get_str(rec, FID_SESSION),
+        "keep_password": get_str(rec, FID_KEEP_PWD),
+    }
+
+
+def _clean_meta(value: str | None) -> str:
+    return (value or "").strip()
+
+
+def _row_value(row: dict[str, str | None], col: str) -> str:
+    value = row.get(col, "")
+    return "" if value is None else value
+
+
+def _truthy(value: str | None) -> bool:
+    return _clean_meta(value).lower() in {"1", "true", "yes", "y", "delete", "deleted"}
+
+
+def _validate_string_bytes(col: str, value: str, row_num: int) -> bytes:
+    raw = value.encode("utf-8")
+    if len(raw) > 254:
+        raise ValueError(
+            f"CSV row {row_num}: {col!r} is {len(raw)} UTF-8 bytes; max is 254"
+        )
+    return raw
+
+
+def _csv_field_value(col: str, value: str, row_num: int) -> str:
+    if col == "address":
+        value = value.strip()
+        if not value:
+            raise ValueError(f"CSV row {row_num}: address cannot be empty")
+    elif col == "romon_agent":
+        value = value.strip()
+        if value:
+            try:
+                ipaddress.ip_address(value)
+            except ValueError:
+                raise ValueError(
+                    f"CSV row {row_num}: romon_agent {value!r} is not a valid IP address"
+                ) from None
+    _validate_string_bytes(col, value, row_num)
+    return value
+
+
+def _set_csv_field(rec: Record, col: str, fid: int, value: str, row_num: int) -> bool:
+    value = _csv_field_value(col, value, row_num)
+    field = get_field(rec, fid)
+    if field is None:
+        if value == "":
+            return False
+        raise ValueError(
+            f"CSV row {row_num}: record has no {col!r} field (fid={fid}); "
+            "choose a clone/source row that already has it"
+        )
+    old = get_str(rec, fid)
+    if value == old:
+        return False
+    set_string_field(rec, fid, value.encode("utf-8"))
+    return True
+
+
+def _skip_tlv_payload(body: bytearray, pos: int, tcode: int) -> int | None:
+    n = len(body)
+    if tcode in (0x00, 0x01):
+        return pos
+    if tcode == 0x09:
+        return pos + 1 if pos + 1 <= n else None
+    if tcode == 0x08:
+        return pos + 4 if pos + 4 <= n else None
+    if tcode == 0x10:
+        return pos + 8 if pos + 8 <= n else None
+    if tcode == 0x18:
+        return pos + 16 if pos + 16 <= n else None
+    if tcode in (0x21, 0x29, 0x31):
+        if pos >= n:
+            return None
+        ln = body[pos]
+        return pos + 1 + ln if pos + 1 + ln <= n else None
+    if tcode in (0x20, 0x28, 0x30):
+        if pos + 2 > n:
+            return None
+        ln = int.from_bytes(body[pos : pos + 2], "little")
+        return pos + 2 + ln if pos + 2 + ln <= n else None
+    return None
+
+
+def set_u32_tlv(rec: Record, full_key: int, value: int) -> bool:
+    if not 0 <= value <= 0xFFFFFFFF:
+        raise ValueError(f"cannot store u32 field {full_key:#x}={value}")
+    i = 2  # past "M2"
+    body = rec.body
+    while i + 4 <= len(body):
+        key = body[i] | (body[i + 1] << 8) | (body[i + 2] << 16)
+        tcode = body[i + 3]
+        payload = i + 4
+        end = _skip_tlv_payload(body, payload, tcode)
+        if end is None:
+            return False
+        if key == full_key:
+            if tcode == 0x09:
+                if value > 255:
+                    raise ValueError(
+                        f"cannot store compact field {full_key:#x}={value}; max is 255"
+                    )
+                body[payload] = value
+            elif tcode == 0x08:
+                body[payload : payload + 4] = value.to_bytes(4, "little")
+            else:
+                raise ValueError(
+                    f"field {full_key:#x} is tcode {tcode:#x}, not u32"
+                )
+            rec.fields = parse_record(rec.body)
+            return True
+        i = end
+    return False
+
+
+def _parse_csv_rows(path: str) -> list[tuple[int, dict[str, str | None]]]:
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        sample = fh.read(8192)
+        fh.seek(0)
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+        except csv.Error:
+            dialect = csv.excel
+        reader = csv.DictReader(fh, dialect=dialect)
+        if reader.fieldnames is None:
+            raise ValueError("CSV has no header row")
+        missing = [col for col in CSV_COLUMNS if col not in reader.fieldnames]
+        if missing:
+            raise ValueError(f"CSV is missing required columns: {', '.join(missing)}")
+        rows = []
+        for line_num, row in enumerate(reader, start=2):
+            extra = row.get(None)
+            if extra:
+                raise ValueError(f"CSV row {line_num}: too many cells: {extra!r}")
+            if not any((_row_value(row, col) or "").strip() for col in CSV_COLUMNS):
+                continue
+            rows.append((line_num, row))
+    return rows
+
+
+def _normalized_readonly_value(col: str, value: str) -> str:
+    if col == "kind":
+        cleaned = value.strip().lower()
+        if re.fullmatch(r"[0-9a-f]{1,8}", cleaned):
+            return cleaned.zfill(8)
+    return value
+
+
+def _validate_existing_row(
+    row: dict[str, str | None],
+    expected: dict[str, str],
+    idx: int,
+    row_num: int,
+) -> None:
+    for col in ("__source_sha256", "__record_index", "__record_hash", *CSV_READONLY_COLUMNS):
+        got = _normalized_readonly_value(col, _row_value(row, col))
+        want = _normalized_readonly_value(col, expected[col])
+        if got != want:
+            raise ValueError(
+                f"CSV row {row_num}: read-only column {col!r} changed for "
+                f"record #{idx} (got {got!r}, expected {expected[col]!r})"
+            )
+    if _clean_meta(_row_value(row, "__clone_from")):
+        raise ValueError(
+            f"CSV row {row_num}: __clone_from is only valid with __action=add"
+        )
+
+
+def _build_records_from_csv(
+    source_hash: str,
+    records: list[Record],
+    rows: list[tuple[int, dict[str, str | None]]],
+    *,
+    allow_add: bool,
+) -> tuple[list[Record], list[str]]:
+    result = [clone_record(rec) for rec in records]
+    seen: set[int] = set()
+    deleted: set[int] = set()
+    added: list[Record] = []
+    report = {
+        "edited_records": 0,
+        "changed_fields": 0,
+        "deleted_records": 0,
+        "added_records": 0,
+    }
+    warnings: list[str] = []
+
+    for row_num, row in rows:
+        action = _clean_meta(_row_value(row, "__action")).lower()
+        if action in {"", "update"}:
+            action = "update"
+        elif action == "delete":
+            action = "update"
+            row["__delete"] = "yes"
+        elif action != "add":
+            raise ValueError(f"CSV row {row_num}: unsupported __action {action!r}")
+
+        row_source = _row_value(row, "__source_sha256")
+        if row_source != source_hash:
+            raise ValueError(
+                f"CSV row {row_num}: __source_sha256 does not match the input .cdb"
+            )
+
+        if action == "add":
+            if not allow_add:
+                raise ValueError(
+                    f"CSV row {row_num}: add rows require --allow-add"
+                )
+            if _truthy(_row_value(row, "__delete")):
+                raise ValueError(f"CSV row {row_num}: add row cannot also be deleted")
+            clone_from = _clean_meta(_row_value(row, "__clone_from"))
+            if not clone_from:
+                clone_from = _clean_meta(_row_value(row, "__record_index"))
+            if not clone_from.isdigit():
+                raise ValueError(
+                    f"CSV row {row_num}: add row needs __clone_from or __record_index"
+                )
+            source_idx = int(clone_from)
+            if source_idx < 0 or source_idx >= len(records):
+                raise ValueError(
+                    f"CSV row {row_num}: clone source #{source_idx} is out of range"
+                )
+            row_hash = _clean_meta(_row_value(row, "__record_hash"))
+            if row_hash and row_hash != record_hash(records[source_idx]):
+                raise ValueError(
+                    f"CSV row {row_num}: __record_hash does not match clone source "
+                    f"#{source_idx}"
+            )
+
+            rec = clone_record(records[source_idx])
+            next_id = len(records) + len(added) + 1
+            if not set_u32_tlv(rec, CSV_RECORD_ID_KEY, next_id):
+                raise ValueError(
+                    f"CSV row {row_num}: clone source #{source_idx} has no "
+                    f"record id field {CSV_RECORD_ID_KEY:#x}"
+                )
+
+            name = _row_value(row, "name") or _row_value(row, "comment") or _row_value(row, "address")
+            row["name"] = name
+            for col, fid in CSV_ADD_COLUMNS.items():
+                value = _row_value(row, col)
+                if col in {"session", "keep_password"} and value == "":
+                    continue
+                _set_csv_field(rec, col, fid, value, row_num)
+            added.append(rec)
+            report["added_records"] += 1
+            continue
+
+        raw_idx = _clean_meta(_row_value(row, "__record_index"))
+        if not raw_idx.isdigit():
+            raise ValueError(f"CSV row {row_num}: invalid __record_index {raw_idx!r}")
+        idx = int(raw_idx)
+        if idx < 0 or idx >= len(records):
+            raise ValueError(f"CSV row {row_num}: record index #{idx} is out of range")
+        if idx in seen:
+            raise ValueError(f"CSV row {row_num}: duplicate record index #{idx}")
+        seen.add(idx)
+
+        expected = csv_row_for_record(source_hash, idx, records[idx])
+        _validate_existing_row(row, expected, idx, row_num)
+
+        if _truthy(_row_value(row, "__delete")):
+            deleted.add(idx)
+            report["deleted_records"] += 1
+            continue
+
+        changed = 0
+        for col, fid in CSV_EDITABLE_COLUMNS.items():
+            new_value = _row_value(row, col)
+            old_value = expected[col]
+            if col in {"address", "romon_agent"}:
+                old_value = old_value.strip()
+            if new_value != old_value:
+                if _set_csv_field(result[idx], col, fid, new_value, row_num):
+                    changed += 1
+        if changed:
+            report["edited_records"] += 1
+            report["changed_fields"] += changed
+
+    missing = sorted(set(range(len(records))) - seen)
+    if missing:
+        shown = ", ".join(f"#{i}" for i in missing[:8])
+        suffix = "..." if len(missing) > 8 else ""
+        raise ValueError(
+            f"CSV is missing {len(missing)} original record rows ({shown}{suffix}); "
+            "use __delete=yes instead of removing rows"
+        )
+
+    new_records = [rec for idx, rec in enumerate(result) if idx not in deleted]
+    new_records.extend(added)
+
+    addrs: dict[str, int] = {}
+    duplicate_addrs: set[str] = set()
+    for rec in new_records:
+        addr = get_str(rec, FID_ADDR)
+        if addr:
+            if addr in addrs:
+                duplicate_addrs.add(addr)
+            addrs[addr] = addrs.get(addr, 0) + 1
+    if duplicate_addrs:
+        warnings.append(
+            "duplicate addresses present: " + ", ".join(sorted(duplicate_addrs)[:8])
+        )
+
+    summary = [
+        f"edited={report['edited_records']}",
+        f"fields={report['changed_fields']}",
+        f"deleted={report['deleted_records']}",
+        f"added={report['added_records']}",
+        f"records_out={len(new_records)}",
+    ]
+    return new_records, summary + warnings
+
+
+def cmd_export_csv(args: argparse.Namespace) -> int:
+    out_path = Path(args.csv)
+    if out_path.exists() and not args.force:
+        print(
+            f"refusing to overwrite existing CSV {str(out_path)!r}; pass --force",
+            file=sys.stderr,
+        )
+        return 1
+
+    source = Path(args.file).read_bytes()
+    source_hash = sha256_bytes(source)
+    _, records = read_file(args.file)
+
+    with open(out_path, "w", newline="", encoding="utf-8-sig") as fh:
+        writer = csv.DictWriter(
+            fh,
+            fieldnames=CSV_COLUMNS,
+            quoting=csv.QUOTE_ALL,
+            lineterminator="\n",
+        )
+        writer.writeheader()
+        for idx, rec in enumerate(records):
+            writer.writerow(csv_row_for_record(source_hash, idx, rec))
+
+    print(f"exported {len(records)} records to {out_path}")
+    return 0
+
+
+def _verify_written_file(path: str, expected: bytes) -> None:
+    _, records = read_file(path)
+    rebuilt = serialize(records)
+    if rebuilt != expected:
+        raise RuntimeError("post-write parse/serialize verification failed")
+
+
+def cmd_import_csv(args: argparse.Namespace) -> int:
+    if args.apply and args.out:
+        print("choose either --apply or --out, not both", file=sys.stderr)
+        return 1
+
+    if args.apply:
+        _check_lock(args.file)
+
+    original = Path(args.file).read_bytes()
+    source_hash = sha256_bytes(original)
+    _, records = read_file(args.file)
+
+    try:
+        rows = _parse_csv_rows(args.csv)
+        new_records, report = _build_records_from_csv(
+            source_hash,
+            records,
+            rows,
+            allow_add=args.allow_add,
+        )
+    except ValueError as e:
+        print(f"CSV import refused: {e}", file=sys.stderr)
+        return 1
+
+    new_buf = serialize(new_records)
+    changed = new_buf != original
+    print("CSV import OK: " + ", ".join(report))
+    if not changed:
+        print("No byte changes.")
+
+    if args.out:
+        out_path = Path(args.out)
+        if out_path.exists() and not args.force:
+            print(
+                f"refusing to overwrite existing output {str(out_path)!r}; pass --force",
+                file=sys.stderr,
+            )
+            return 1
+        if out_path.resolve() == Path(args.file).resolve():
+            print("use --apply to write back to the input file", file=sys.stderr)
+            return 1
+        try:
+            _atomic_write(str(out_path), new_buf)
+            _verify_written_file(str(out_path), new_buf)
+        except Exception as e:
+            print(f"write failed: {e}", file=sys.stderr)
+            return 5
+        print(f"wrote {out_path}")
+        return 0
+
+    if args.apply:
+        bak, status = _backup(args.file)
+        try:
+            _atomic_write(args.file, new_buf)
+            _verify_written_file(args.file, new_buf)
+        except Exception as e:
+            Path(args.file).write_bytes(Path(bak).read_bytes())
+            print(f"write failed, restored backup: {e}", file=sys.stderr)
+            return 5
+        print(f"updated {args.file}  backup {status}: {bak}")
+        return 0
+
+    print("Dry run only. Pass --out <file.cdb> or --apply to write changes.")
+    return 0
 
 
 def cmd_list(args: argparse.Namespace) -> int:
@@ -468,6 +962,34 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Winbox 4 .cdb connection editor")
     p.add_argument("file", help="path to a .cdb file")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    pexp = sub.add_parser("export-csv", help="export entries to an editable CSV")
+    pexp.add_argument("csv", help="path to write the CSV file")
+    pexp.add_argument("--force", action="store_true", help="overwrite an existing CSV")
+    pexp.set_defaults(func=cmd_export_csv)
+
+    pimp = sub.add_parser(
+        "import-csv",
+        help="validate/import an edited CSV; dry-run unless --out or --apply is used",
+    )
+    pimp.add_argument("csv", help="path to the edited CSV file")
+    pimp.add_argument("--out", help="write the edited database to a new .cdb file")
+    pimp.add_argument(
+        "--apply",
+        action="store_true",
+        help="write changes back to the input .cdb using the normal backup policy",
+    )
+    pimp.add_argument(
+        "--allow-add",
+        action="store_true",
+        help="allow rows with __action=add to clone an existing record",
+    )
+    pimp.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite an existing --out file",
+    )
+    pimp.set_defaults(func=cmd_import_csv)
 
     pl = sub.add_parser("list", help="list entries")
     pl.add_argument("--group", help="filter by exact group")
